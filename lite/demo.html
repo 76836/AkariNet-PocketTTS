@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PocketTTS Lite · Akari</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0b0f0e; color: #e8f0ea; margin: 0; padding: 24px; }
+    main { max-width: 640px; margin: 0 auto; }
+    textarea { width: 100%; min-height: 120px; border-radius: 12px; border: 1px solid #2a3a32; background: #121a17; color: inherit; padding: 12px; }
+    button { margin-top: 12px; padding: 10px 16px; border-radius: 10px; border: 0; background: #cbf36b; color: #132018; font-weight: 700; cursor: pointer; }
+    button.secondary { background: #24332c; color: #e8f0ea; margin-left: 8px; }
+    #status { margin-top: 12px; color: #9bb0a4; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>PocketTTS Lite</h1>
+    <p>Offline int8 Pocket TTS with built-in Akari embedding. Enhanced + 1.1× varispeed (same as fixed HTML).</p>
+    <textarea id="text">Hello. This is the Akari PocketTTS Lite voice.</textarea>
+    <div>
+      <button id="speak">Speak</button>
+      <button class="secondary" id="stop">Stop</button>
+    </div>
+    <p id="status">Loading voice.js…</p>
+  </main>
+  <script>
+    const status = document.getElementById('status');
+    const orig = console.log;
+    console.log = function () {
+      try {
+        if (arguments[0] && String(arguments[0]).indexOf('[PocketTTS Lite]') === 0) {
+          status.textContent = Array.prototype.slice.call(arguments).join(' ');
+        }
+      } catch (_) {}
+      return orig.apply(console, arguments);
+    };
+    document.getElementById('speak').onclick = function () {
+      if (window.speak) window.speak(document.getElementById('text').value);
+    };
+    document.getElementById('stop').onclick = function () {
+      if (window.interruptTTS) window.interruptTTS();
+    };
+  </script>
+  <script src="./voice.js"></script>
+</body>
+</html>
