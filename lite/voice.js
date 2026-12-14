@@ -41,12 +41,66 @@
 
   window._speechQueue = window._speechQueue || [];
 
-  function notify(msg) {
+  var _ttsProgNote = null;
+  function _ensureTtsProgNote() {
+    var area = document.getElementById('notificationArea');
+    if (!area) return null;
+    if (_ttsProgNote && _ttsProgNote.isConnected) return _ttsProgNote;
+    var note = document.createElement('div');
+    note.className = 'notification-container ac-progress-note show';
+    note.innerHTML =
+      '<div class="notification-content">' +
+      '<div class="notification-title">Akari Voice</div>' +
+      '<div class="notification-body ac-prog-body">Starting…</div>' +
+      '<div class="ac-prog-track"><div class="ac-prog-fill" style="width:0%"></div></div>' +
+      '</div>' +
+      '<button class="notification-close" type="button" aria-label="Dismiss">✕</button>';
+    var close = function () {
+      note.classList.remove('show');
+      setTimeout(function () { try { note.remove(); } catch (_) {} }, 350);
+      if (_ttsProgNote === note) _ttsProgNote = null;
+    };
+    note.querySelector('.notification-close').onclick = close;
+    area.prepend(note);
+    _ttsProgNote = note;
+    return note;
+  }
+  function ttsProgress(percent, text) {
+    var p = Math.max(0, Math.min(100, Math.round(percent)));
+    var msg = text || 'Loading…';
+    var note = _ensureTtsProgNote();
+    if (note) {
+      var body = note.querySelector('.ac-prog-body');
+      var fill = note.querySelector('.ac-prog-fill');
+      if (body) body.textContent = (p < 100 ? '[' + p + '%] ' : '') + msg;
+      if (fill) fill.style.width = p + '%';
+      if (p >= 100) {
+        setTimeout(function () {
+          if (_ttsProgNote === note) {
+            note.classList.remove('show');
+            setTimeout(function () { try { note.remove(); } catch (_) {} }, 350);
+            _ttsProgNote = null;
+          }
+        }, 1600);
+      }
+    } else if (window.app && typeof window.app.notify === 'function') {
+      try {
+        window.app.notify('Akari Voice', (p < 100 ? '[' + p + '%] ' : '') + msg, {
+          borderColors: ['#00c8c8', '#6aa8ff']
+        });
+      } catch (_) {}
+    }
+    console.log('[PocketTTS Lite]', p + '%', msg);
+  }
+  function notifyError(msg) {
     try {
-      if (window.app && app.notify) app.notify('PocketTTS Lite', msg);
-      else console.log('[PocketTTS Lite]', msg);
+      if (window.app && app.notify) {
+        app.notify('PocketTTS Lite', msg, { borderColors: ['#ff5c7a', '#a33'] });
+      } else {
+        console.error('[PocketTTS Lite]', msg);
+      }
     } catch (_) {
-      console.log('[PocketTTS Lite]', msg);
+      console.error('[PocketTTS Lite]', msg);
     }
   }
 
@@ -83,7 +137,7 @@
     var assets = Object.create(null);
     for (var i = 0; i < ASSET_NAMES.length; i++) {
       var name = ASSET_NAMES[i];
-      notify('Loading model ' + (i + 1) + '/' + ASSET_NAMES.length + '…');
+      ttsProgress(8 + Math.round(((i + 1) / ASSET_NAMES.length) * 72), 'Loading model ' + (i + 1) + '/' + ASSET_NAMES.length + '…');
       var res = await fetch(new URL('models/' + name, BASE));
       if (!res.ok) throw new Error('Failed to fetch models/' + name + ' (' + res.status + ')');
       assets[name] = await res.arrayBuffer();
@@ -650,35 +704,55 @@ function encodeWav(samples, sampleRate) {
     return buf;
   }
 
+  function emitTtsEnd(detail) {
+    try {
+      window.dispatchEvent(new CustomEvent('akari:tts-end', { detail: detail || { source: 'pockettts-lite' } }));
+    } catch (_) {}
+  }
+  function emitTtsStart(detail) {
+    try {
+      window.dispatchEvent(new CustomEvent('akari:tts-start', { detail: detail || { source: 'pockettts-lite' } }));
+    } catch (_) {}
+  }
+
   function playNext() {
     if (isPlaying) return;
     if (!playQueue.length) return;
     isPlaying = true;
     var ctx = ensureAudio();
-    var buffer = playQueue.shift();
+    var item = playQueue.shift();
+    var buffer = item && item.buffer ? item.buffer : item;
+    var meta = item && item.meta ? item.meta : {};
     var source = ctx.createBufferSource();
     source.buffer = buffer;
     currentSource = source;
+    var finished = false;
     var finish = function () {
+      if (finished) return;
+      finished = true;
       isPlaying = false;
       currentSource = null;
+      emitTtsEnd({ source: 'pockettts-lite', text: meta.text || '' });
       setTimeout(playNext, 40);
     };
+    emitTtsStart({ source: 'pockettts-lite', text: meta.text || '' });
     if (window.AkariLipsync && typeof window.AkariLipsync.playThrough === 'function') {
       window.AkariLipsync.playThrough(ctx, source, finish);
     } else {
       source.connect(ctx.destination);
       source.onended = finish;
-      source.start(0);
+      try { source.start(0); } catch (e) { finish(); }
     }
   }
 
   async function speakImpl(text) {
     var t = String(text || '').trim();
     if (!t) return;
-    notify('Synthesizing…');
     var result = await synthesizeEnhanced(t);
-    playQueue.push(samplesToBuffer(result.samples, result.sampleRate));
+    playQueue.push({
+      buffer: samplesToBuffer(result.samples, result.sampleRate),
+      meta: { text: t }
+    });
     playNext();
   }
 
@@ -698,22 +772,25 @@ function encodeWav(samples, sampleRate) {
     }
     speakImpl(t).catch(function (e) {
       console.error('[PocketTTS Lite]', e);
-      notify(String(e && e.message ? e.message : e));
+      notifyError(String(e && e.message ? e.message : e));
     });
   }
 
   function interrupt() {
     pending = [];
+    var had = isPlaying || playQueue.length > 0;
     playQueue = [];
     try {
       if (currentSource) currentSource.stop();
     } catch (_) {}
     currentSource = null;
     isPlaying = false;
+    if (had) emitTtsEnd({ source: 'pockettts-lite', interrupted: true });
   }
 
+  // Writable isReady — some boot paths assign tts.isReady = true
   window.tts = {
-    get isReady() { return ready; },
+    isReady: false,
     speak: speak,
     interrupt: interrupt
   };
@@ -722,18 +799,19 @@ function encodeWav(samples, sampleRate) {
 
   (async function boot() {
     try {
-      notify('PocketTTS Lite starting…');
+      ttsProgress(2, 'PocketTTS Lite starting…');
       await ensureEmbedding();
+      ttsProgress(8, 'Voice embedding ready…');
       await ensureEngine();
       ready = true;
       loading = false;
       window.tts.isReady = true;
-      notify('PocketTTS Lite ready');
+      ttsProgress(100, 'Voice ready');
       flushPending();
     } catch (e) {
       loading = false;
       console.error('[PocketTTS Lite] init failed', e);
-      notify('PocketTTS Lite failed: ' + (e && e.message ? e.message : e));
+      notifyError('PocketTTS Lite failed: ' + (e && e.message ? e.message : e));
     }
   })();
 })();
