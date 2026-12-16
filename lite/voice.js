@@ -666,6 +666,117 @@ function encodeWav(samples, sampleRate) {
   }
   
 
+
+  // --- Piper/Kitten-style clean + sentence parse (TTS input only) ---
+  var MAX_CHARS = 180;
+  var MIN_WORDS = 1;
+
+  function cleanForSpeech(raw) {
+    if (!raw || !String(raw).trim()) return '';
+    var text = String(raw).replace(/\r\n?/g, '\n');
+    text = text.replace(/```[\s\S]*?```/g, ' ');
+    text = text.replace(/~~~[\s\S]*?~~~/g, ' ');
+    text = text.replace(/!\[([^\]]*)\]\([^)]+\)/g, ' ');
+    text = text.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+    text = text.replace(/https?:\/\/\S+/gi, ' ');
+    text = text.replace(/^\s{0,3}#{1,6}\s+/gm, '');
+    text = text.replace(/^\s*>+\s?/gm, '');
+    text = text.replace(/^\s*(?:[-*+]\s+|\d+[.)]\s+)/gm, '');
+    text = text.replace(/^\s*[-*_]{3,}\s*$/gm, ' ');
+    text = text.replace(/^\s*\|.*\|\s*$/gm, function (line) {
+      return /\|\s*:?-{2,}:?\s*(?:\||$)/.test(line)
+        ? ' '
+        : line.replace(/^\s*\|/, '').replace(/\|\s*$/, '').replace(/\s*\|\s*/g, ', ');
+    });
+    text = text.replace(/`([^`]+)`/g, '$1');
+    text = text.replace(/~~([^~]+)~~/g, '$1');
+    text = text.replace(/(\*\*|__)(.*?)\1/g, '$2');
+    text = text.replace(/([*_])(.*?)\1/g, '$2');
+    var actionWords = /^(?:ahem|blinks?|blush(?:es|ing)?|chuckles?|coughs?|cries|exhales?|giggles?|gasps?|grins?|groans?|laughs?|nods?|pants?|shrugs?|sighs?|smiles?|sniffles?|sobs?|stammers?|stares?|yawns?|whispers?|winces?)\.?$/i;
+    text = text.replace(/\*([^*\n]+)\*/g, function (_, content) {
+      return actionWords.test(content.trim()) ? ' ' : content;
+    });
+    text = text.replace(/\(([^()\n]{1,40})\)/g, function (whole, content) {
+      return actionWords.test(content.trim()) ? ' ' : whole;
+    });
+    text = text.replace(/\[([^\[\]\n]{1,40})\]/g, function (whole, content) {
+      return actionWords.test(content.trim()) ? ' ' : whole;
+    });
+    text = text.split('\n').map(function (line) { return line.trim(); }).filter(Boolean).join(' ');
+    return text.replace(/\s+/g, ' ').trim();
+  }
+
+  function protectAbbreviations(text) {
+    var token = 'PTTLITE_DOT';
+    var abbreviations = ['Mr.', 'Mrs.', 'Ms.', 'Dr.', 'Prof.', 'Sr.', 'Jr.', 'St.', 'vs.', 'etc.', 'e.g.', 'i.e.'];
+    abbreviations.forEach(function (abbr) {
+      text = text.replace(new RegExp('\\b' + abbr.replace(/\./g, '\\.') + '(?=\\s|$)', 'gi'), function (m) {
+        return m.replace(/\./g, token);
+      });
+    });
+    text = text.replace(/\b(\d+)\.(?=\d)/g, '$1' + token);
+    return { text: text, token: token };
+  }
+
+  function restoreProtected(text, token) {
+    return text.replace(new RegExp(token, 'g'), '.');
+  }
+
+  function wordCount(text) {
+    var m = String(text || '').trim().match(/\S+/g);
+    return m ? m.length : 0;
+  }
+
+  function splitLongChunk(text) {
+    var chunks = [];
+    var remaining = text.trim();
+    while (remaining.length > MAX_CHARS) {
+      var window = remaining.slice(0, MAX_CHARS + 1);
+      var cut = -1;
+      var punctuation = /[,;:]\s+/g;
+      var match;
+      while ((match = punctuation.exec(window))) {
+        if (match.index + 1 <= MAX_CHARS) cut = match.index + 1;
+      }
+      if (cut < 1) {
+        var space = window.lastIndexOf(' ', MAX_CHARS);
+        cut = space > 0 ? space : MAX_CHARS;
+      }
+      chunks.push(remaining.slice(0, cut).trim());
+      remaining = remaining.slice(cut).trim();
+    }
+    if (remaining) chunks.push(remaining);
+    return chunks;
+  }
+
+  function parseForSpeech(rawText) {
+    var cleaned = cleanForSpeech(rawText);
+    if (!cleaned) return [];
+    var protectedText = protectAbbreviations(cleaned);
+    var text = protectedText.text;
+    var token = protectedText.token;
+    var parts = text.split(/(?<=[.!?]+["')\]]?)\s+/);
+    var chunks = [];
+    parts.forEach(function (part) {
+      part = part.trim();
+      if (!part) return;
+      chunks = chunks.concat(splitLongChunk(part));
+    });
+    for (var i = 0; i < chunks.length - 1; i++) {
+      if (chunks[i].length < 12 && (chunks[i].endsWith(',') || chunks[i].endsWith(':'))) {
+        chunks[i + 1] = chunks[i] + ' ' + chunks[i + 1];
+        chunks.splice(i, 1);
+        i--;
+      }
+    }
+    return chunks.map(function (chunk) {
+      return restoreProtected(chunk, token).replace(/\s+/g, ' ').trim();
+    }).filter(function (c) {
+      return c && (wordCount(c) >= MIN_WORDS || c.length > 0);
+    });
+  }
+
+
   async function synthesizeEnhanced(text) {
     var eng = await ensureEngine();
     var emb = await ensureEmbedding();
@@ -715,6 +826,9 @@ function encodeWav(samples, sampleRate) {
     } catch (_) {}
   }
 
+  var activeUtterances = 0; // buffers still to play for open speak jobs
+  var speakChain = Promise.resolve();
+
   function playNext() {
     if (isPlaying) return;
     if (!playQueue.length) return;
@@ -732,10 +846,14 @@ function encodeWav(samples, sampleRate) {
       finished = true;
       isPlaying = false;
       currentSource = null;
-      emitTtsEnd({ source: 'pockettts-lite', text: meta.text || '' });
+      if (activeUtterances > 0) activeUtterances -= 1;
+      // One akari:tts-end per original speak() once all of its chunks (and prior queue) drained
+      if (meta.finalChunk && activeUtterances === 0 && playQueue.length === 0) {
+        emitTtsEnd({ source: 'pockettts-lite', text: meta.rootText || meta.text || '' });
+      }
       setTimeout(playNext, 40);
     };
-    emitTtsStart({ source: 'pockettts-lite', text: meta.text || '' });
+    if (meta.firstChunk) emitTtsStart({ source: 'pockettts-lite', text: meta.rootText || meta.text || '' });
     if (window.AkariLipsync && typeof window.AkariLipsync.playThrough === 'function') {
       window.AkariLipsync.playThrough(ctx, source, finish);
     } else {
@@ -747,20 +865,35 @@ function encodeWav(samples, sampleRate) {
 
   async function speakImpl(text) {
     var t = String(text || '').trim();
-    if (!t) return;
-    var result = await synthesizeEnhanced(t);
-    playQueue.push({
-      buffer: samplesToBuffer(result.samples, result.sampleRate),
-      meta: { text: t }
-    });
-    playNext();
+    if (!t) {
+      emitTtsEnd({ source: 'pockettts-lite', text: '' });
+      return;
+    }
+    var chunks = parseForSpeech(t);
+    if (!chunks.length) {
+      emitTtsEnd({ source: 'pockettts-lite', text: t });
+      return;
+    }
+    for (var i = 0; i < chunks.length; i++) {
+      var piece = chunks[i];
+      var result = await synthesizeEnhanced(piece);
+      activeUtterances += 1;
+      playQueue.push({
+        buffer: samplesToBuffer(result.samples, result.sampleRate),
+        meta: {
+          text: piece,
+          rootText: t,
+          firstChunk: i === 0,
+          finalChunk: i === chunks.length - 1
+        }
+      });
+      playNext();
+    }
   }
 
   function flushPending() {
     var q = pending.splice(0, pending.length);
-    q.forEach(function (t) {
-      speakImpl(t).catch(function (e) { console.error('[PocketTTS Lite]', e); });
-    });
+    q.forEach(function (t) { speak(t); });
   }
 
   function speak(text) {
@@ -770,16 +903,21 @@ function encodeWav(samples, sampleRate) {
       pending.push(t);
       return;
     }
-    speakImpl(t).catch(function (e) {
+    speakChain = speakChain.then(function () {
+      return speakImpl(t);
+    }).catch(function (e) {
       console.error('[PocketTTS Lite]', e);
       notifyError(String(e && e.message ? e.message : e));
+      emitTtsEnd({ source: 'pockettts-lite', error: true });
     });
   }
 
   function interrupt() {
     pending = [];
-    var had = isPlaying || playQueue.length > 0;
+    var had = isPlaying || playQueue.length > 0 || activeUtterances > 0;
     playQueue = [];
+    activeUtterances = 0;
+    speakChain = Promise.resolve();
     try {
       if (currentSource) currentSource.stop();
     } catch (_) {}
